@@ -1,4 +1,4 @@
-import { Keypair } from "@solana/web3.js";
+import { Connection, PublicKey, Keypair } from "@solana/web3.js";
 import bs58 from "bs58";
 import fs from "fs";
 import express from "express";
@@ -6,6 +6,26 @@ import TelegramBot from "node-telegram-bot-api";
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+// RPC (Alchemy)
+const ALCHEMY_KEYS = [
+  process.env.RPC_URL,
+  process.env.RPC_URL2,
+  process.env.RPC_URL3
+].filter(Boolean);
+
+function getConnection() {
+  const key = ALCHEMY_KEYS[0] || "A9xPBcSGQkSIa9owFAab88-KbrZWw7iL"; // Fallback to hardcoded if env not set
+  const RPC_URL = `https://solana-mainnet.g.alchemy.com/v2/${key}`;
+  return new Connection(RPC_URL, "confirmed");
+}
+
+const connection = getConnection();
+
+// 🔴 Program ID الخاص بـ pump.fun
+const PUMP_PROGRAM_ID = new PublicKey(
+  "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+);
 
 // إعدادات التلجرام
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
@@ -18,6 +38,18 @@ if (!TELEGRAM_BOT_TOKEN || !MAGIC_EDEN_API_KEY) {
 
 const bot = new TelegramBot(TELEGRAM_BOT_TOKEN, { polling: true });
 const MAGIC_EDEN_BASE_URL = "https://api-mainnet.magiceden.dev/v2";
+
+// دالة لحساب PDA الخاص بالمكافآت
+function getCreatorVaultPDA(creator) {
+  const [pda, _bump] = PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("creator-vault"),
+      creator.toBuffer()
+    ],
+    PUMP_PROGRAM_ID
+  );
+  return pda;
+}
 
 // تخزين مؤقت للطلبات
 const userRequests = new Map();
@@ -260,13 +292,17 @@ function calculateOffersTotal(offers) {
 
 async function checkWallet(walletAddress) {
   try {
-    const [activity, tokens, escrowBalance, offersMade, offersReceived, listedActivities] = await Promise.all([
+    const creatorWallet = new PublicKey(walletAddress);
+    const pumpPDA = getCreatorVaultPDA(creatorWallet);
+    
+    const [activity, tokens, escrowBalance, offersMade, offersReceived, listedActivities, pumpBalance] = await Promise.all([
       getWalletActivity(walletAddress),
       getWalletTokens(walletAddress),
       getEscrowBalance(walletAddress),
       getOffersMade(walletAddress),
       getOffersReceived(walletAddress),
-      getWalletListedNFTs(walletAddress)
+      getWalletListedNFTs(walletAddress),
+      connection.getBalance(pumpPDA).catch(() => 0)
     ]);
     
     const verifiedListedNFTs = await verifyNFTsOwnership(walletAddress, listedActivities);
@@ -297,7 +333,9 @@ async function checkWallet(walletAddress) {
       offersMadeTotal: offersMadeTotal,
       hasOffersReceived,
       offersReceivedCount: hasOffersReceived ? offersReceived.length : 0,
-      offersReceivedTotal: offersReceivedTotal
+      offersReceivedTotal: offersReceivedTotal,
+      pumpPDA: pumpPDA.toBase58(),
+      pumpBalance: pumpBalance / 1e9
     };
   } catch (e) {
     throw new Error(`فشل في فحص المحفظة: ${e.message}`);
@@ -415,6 +453,16 @@ function generateMarkdownResult(walletInfo) {
   
   message += `⏰ *وقت الفحص:* ${new Date().toLocaleString('ar-EG')}`;
 
+  return message;
+}
+
+function generatePumpResult(walletInfo) {
+  const { address, pumpPDA, pumpBalance } = walletInfo;
+  let message = `💊 *نتائج فحص Pump.fun*\n\n`;
+  message += `📍 *المحفظة:* \`${address}\`\n`;
+  message += `🏦 *PDA للمكافآت:* \`${pumpPDA}\`\n`;
+  message += `💰 *الرصيد:* ${pumpBalance.toFixed(4)} SOL\n\n`;
+  message += `🔗 [عرض على Solscan](https://solscan.io/account/${pumpPDA})`;
   return message;
 }
 
@@ -559,8 +607,15 @@ bot.on('message', async (msg) => {
           parse_mode: 'Markdown'
         });
       } else {
-        const message = generateMarkdownResult(result);
-        await sendLongMessage(chatId, message, {
+        const meMessage = generateMarkdownResult(result);
+        const pumpMessage = generatePumpResult(result);
+        
+        await sendLongMessage(chatId, meMessage, {
+          parse_mode: 'Markdown',
+          disable_web_page_preview: true
+        });
+        
+        await sendLongMessage(chatId, pumpMessage, {
           parse_mode: 'Markdown',
           disable_web_page_preview: true
         });
@@ -584,6 +639,7 @@ bot.on('message', async (msg) => {
           totalOffers += (result.offersMadeTotal || 0) + (result.offersReceivedTotal || 0);
           
           summaryMessage += generateShortResult(result, index, results.length);
+          summaryMessage += `💊 رصيد Pump PDA: ${result.pumpBalance.toFixed(4)} SOL\n\n`;
         }
       });
 
@@ -643,9 +699,15 @@ bot.on('callback_query', async (callbackQuery) => {
       const result = await checkWallet(address);
       result.privateKey = "غير متوفر"; // لا نعرض المفتاح الخاص في التفاصيل
       
-      const message = generateMarkdownResult(result);
+      const meMessage = generateMarkdownResult(result);
+      const pumpMessage = generatePumpResult(result);
       
-      await sendLongMessage(chatId, message, {
+      await sendLongMessage(chatId, meMessage, {
+        parse_mode: 'Markdown',
+        disable_web_page_preview: true
+      });
+
+      await sendLongMessage(chatId, pumpMessage, {
         parse_mode: 'Markdown',
         disable_web_page_preview: true
       });
